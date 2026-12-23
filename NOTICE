@@ -1,0 +1,8 @@
+weft
+Required Notice: Copyright 2026 congwa (https://github.com/congwa)
+
+本程序包含经过修改的 tsubasa（https://github.com/AFK-in-RL/tsubasa），改动见
+third_party/tsubasa.patch。其声明如下：
+Required Notice: Copyright 2026 AFK-in-RL (https://github.com/AFK-in-RL)
+
+其他依赖的许可证见 THIRD_PARTY_NOTICES。

@@ -1,0 +1,74 @@
+name: 内核兼容
+on:
+  schedule: [{ cron: "17 3 * * *" }]
+  workflow_dispatch:
+  workflow_call:
+permissions: { contents: read }
+jobs:
+  kernels:
+    strategy:
+      fail-fast: false
+      matrix: { channel: [stable, preview] }
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env: { GH_TOKEN: "${{ github.token }}" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - name: 下载官方内核
+        run: |
+          list=$(scripts/kernels.sh "$RUNNER_TEMP/kernels" ${{ matrix.channel }})
+          echo "WEFT_KERNELS=$list" >> "$GITHUB_ENV"
+      - name: 本机代理端口
+        run: go test -count=1 -timeout 5m -v -run "OfficialKernels|CheckKernels" ./internal/app ./cmd/weft
+      - name: TUN，且没有进程直连规则
+        run: |
+          go build -o "$RUNNER_TEMP/weft" ./cmd/weft
+          IFS=: read -ra bins <<< "$WEFT_KERNELS"
+          for bin in "${bins[@]}"; do
+            echo "== $bin"
+            sudo scripts/tun-test.sh "$RUNNER_TEMP/weft" "$bin"
+          done
+  native: # 只在运行器内编译和测试，不上传：合并后的程序不能对外发布
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - name: 编译内置 weft 的内核
+        run: |
+          a=$(scripts/build-kernel.sh mihomo "" "$RUNNER_TEMP/native/mihomo" | tail -1)
+          b=$(scripts/build-kernel.sh sing-box "" "$RUNNER_TEMP/native/sing-box" | tail -1)
+          echo "WEFT_NATIVE_KERNELS=$a:$b" >> "$GITHUB_ENV"
+      - run: go test -count=1 -timeout 10m -v -run "Native|CheckKernels|TestLook" ./internal/app ./cmd/weft
+      - name: TUN，且没有进程直连规则
+        run: |
+          go build -o "$RUNNER_TEMP/weft" ./cmd/weft
+          IFS=: read -ra bins <<< "$WEFT_NATIVE_KERNELS"
+          for bin in "${bins[@]}"; do
+            echo "== $bin"
+            sudo scripts/tun-test.sh "$RUNNER_TEMP/weft" "$bin"
+          done
+  latest: # 提前发现上游改动了锚点或内部接口
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env: { GH_TOKEN: "${{ github.token }}" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - run: scripts/build-kernel.sh mihomo "$(gh api repos/MetaCubeX/mihomo/releases/latest --jq .tag_name)" "$RUNNER_TEMP/mihomo"
+      - if: always()
+        run: scripts/build-kernel.sh sing-box "$(gh api repos/SagerNet/sing-box/releases/latest --jq .tag_name)" "$RUNNER_TEMP/sing-box"
+  report:
+    needs: [kernels, native, latest]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions: { issues: write }
+    env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
+    steps:
+      - run: |
+          title="内核兼容测试失败"
+          body="运行记录：$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          n=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$n" ]; then gh issue comment "$n" --body "$body"; else gh issue create --title "$title" --body "$body"; fi

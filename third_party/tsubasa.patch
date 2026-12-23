@@ -1,0 +1,979 @@
+diff --git b/crypto/aes128_test.go b/crypto/aes128_test.go
+new file mode 100644
+index 0000000..9361f15
+--- /dev/null
++++ b/crypto/aes128_test.go
+@@ -0,0 +1,66 @@
++// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
++
++package crypto
++
++import (
++	"bytes"
++	"crypto/hkdf"
++	"crypto/sha256"
++	"testing"
++)
++
++// An end that knows nothing of AES-128 and one that does still meet, under AES-256.
++func TestAES128IsAgreed(t *testing.T) {
++	old := Capabilities &^ CapAES128
++	for _, tt := range []struct {
++		client, server Caps
++		want           bool
++	}{{Capabilities, Capabilities, true}, {Capabilities, old, false}, {old, Capabilities, false}, {old, old, false}} {
++		i, _ := NewInitiator(versionPSK)
++		i.Announce(tt.client)
++		r := NewResponder(versionPSK)
++		r.caps = tt.server
++		hello, _ := i.Hello()
++		resp, srv, err := r.Accept(hello)
++		if err != nil {
++			t.Fatal(err)
++		}
++		cli, err := i.Finish(resp)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if cli.Has(CapAES128) != tt.want || srv.Has(CapAES128) != tt.want {
++			t.Error("AES-128 in use:", cli.Has(CapAES128), srv.Has(CapAES128), "want", tt.want)
++		}
++		buf := make([]byte, 100)
++		for _, upgraded := range []bool{false, true} {
++			if upgraded {
++				if cli.Upgrade([]byte("shared"), nil) != nil || srv.Upgrade([]byte("shared"), nil) != nil {
++					t.Fatal("no upgrade")
++				}
++			}
++			got, err := srv.Open(cli.SealPathTo(buf, 0, []byte("up")))
++			if err != nil || string(got) != "up" {
++				t.Fatal(string(got), err)
++			}
++			got, err = cli.Open(srv.Seal([]byte("down")))
++			if err != nil || string(got) != "down" {
++				t.Fatal(string(got), err)
++			}
++		}
++	}
++}
++
++// The short key is not a part of the long one.
++func TestAES128KeysAreTheirOwn(t *testing.T) {
++	prk := bytes.Repeat([]byte{7}, 32)
++	long, _ := directionalKeys(prk, "x", true, 0)
++	short, _ := directionalKeys(prk, "x", true, CapAES128)
++	key, _ := hkdf.Expand(sha256.New, prk, "tsubasa key c2s x", 32)
++	first, _ := newGCM(key[:16])
++	nonce := make([]byte, nonceSize)
++	a := short.send.Seal(nil, nonce, []byte("text"), nil)
++	if bytes.Equal(a, long.send.Seal(nil, nonce, []byte("text"), nil)) || bytes.Equal(a, first.Seal(nil, nonce, []byte("text"), nil)) {
++		t.Fatal("the AES-128 key follows from the AES-256 one")
++	}
++}
+diff --git a/crypto/crypto.go b/crypto/crypto.go
+index 0acd6cb..3ff2b27 100644
+--- a/crypto/crypto.go
++++ b/crypto/crypto.go
+@@ -124,8 +124,13 @@ const CapHops Caps = 1 << 6
+ // Bits 1 and 2 are not used: releases that spoke version 1 announced an
+ // earlier form of streams with them.
+ 
++// CapAES128 (weft): the session's packets are sealed under AES-128-GCM. Used only
++// where both ends announce it; with any other end the keys stay AES-256. A high
++// bit, so that one a later release takes does not meet it.
++const CapAES128 Caps = 1 << 48
++
+ // Capabilities is what this build announces.
+-const Capabilities Caps = CapPQ | CapStream | CapDatagram
++const Capabilities Caps = CapPQ | CapStream | CapDatagram | CapAES128
+ 
+ // Optional handshake fields.
+ const (
+@@ -240,6 +245,16 @@ func newGCM(key []byte) (cipher.AEAD, error) {
+ 	return cipher.NewGCM(block)
+ }
+ 
++// nonces are lent for the length of one Seal or Open: behind the AEAD's
++// interface each would be an allocation of its own.
++var nonces = sync.Pool{New: func() any { return new([nonceSize]byte) }}
++
++func lendNonce(ctr uint64) *[nonceSize]byte {
++	n := nonces.Get().(*[nonceSize]byte)
++	copy(n[:], nonceFor(ctr))
++	return n
++}
++
+ func nonceFor(ctr uint64) []byte {
+ 	var n [nonceSize]byte
+ 	binary.BigEndian.PutUint64(n[4:], ctr)
+@@ -346,17 +361,22 @@ func (s *Session) Upgraded() bool {
+ 
+ // Seal wraps an inner frame into a wire data packet on path 0, under the
+ // session's current keys.
+-func (s *Session) Seal(frame []byte) []byte { return s.seal(0, false, frame) }
++func (s *Session) Seal(frame []byte) []byte { return s.seal(nil, 0, false, frame) }
+ 
+ // SealPath is Seal on a path of the caller's choosing, below MaxPaths.
+-func (s *Session) SealPath(path uint8, frame []byte) []byte { return s.seal(path, false, frame) }
++func (s *Session) SealPath(path uint8, frame []byte) []byte { return s.seal(nil, path, false, frame) }
++
++// SealPathTo is SealPath into buf, which is overwritten, if it has the room.
++func (s *Session) SealPathTo(buf []byte, path uint8, frame []byte) []byte {
++	return s.seal(buf, path, false, frame)
++}
+ 
+ // SealInitial is Seal under the keys the handshake made, whether or not the
+ // session has been upgraded since: for the frames of the exchange that leads to
+ // Upgrade, which a peer that has not finished it must still be able to read.
+-func (s *Session) SealInitial(frame []byte) []byte { return s.seal(0, true, frame) }
++func (s *Session) SealInitial(frame []byte) []byte { return s.seal(nil, 0, true, frame) }
+ 
+-func (s *Session) seal(path uint8, initial bool, frame []byte) []byte {
++func (s *Session) seal(buf []byte, path uint8, initial bool, frame []byte) []byte {
+ 	if path >= MaxPaths {
+ 		panic("crypto: path out of range")
+ 	}
+@@ -377,11 +397,17 @@ func (s *Session) seal(path uint8, initial bool, frame []byte) []byte {
+ 	}
+ 	ctr := uint64(ph)<<63 | uint64(path)<<pathShift | num
+ 
+-	out := make([]byte, 12, 12+len(frame)+tagSize)
++	if cap(buf) < 12+len(frame)+tagSize {
++		buf = make([]byte, 12+len(frame)+tagSize)
++	}
++	out := buf[:12]
+ 	binary.BigEndian.PutUint32(out[0:4], s.id)
+ 	binary.BigEndian.PutUint64(out[4:12], ctr)
+ 	// AAD = the cleartext header, so id+counter are authenticated.
+-	return k.send.Seal(out, nonceFor(ctr), frame, out[0:12])
++	nonce := lendNonce(ctr)
++	out = k.send.Seal(out, nonce[:], frame, out[0:12])
++	nonces.Put(nonce)
++	return out
+ }
+ 
+ // Open authenticates and decrypts a wire data packet into its inner frame.
+@@ -414,7 +440,9 @@ func (s *Session) OpenPacket(wire []byte) ([]byte, Packet, error) {
+ 	if k == nil || pk.Path >= MaxPaths {
+ 		return nil, Packet{}, ErrAuth
+ 	}
+-	pt, err := k.recv.Open(nil, nonceFor(ctr), wire[12:], wire[0:12])
++	nonce := lendNonce(ctr)
++	pt, err := k.recv.Open(nil, nonce[:], wire[12:], wire[0:12])
++	nonces.Put(nonce)
+ 	if err != nil {
+ 		return nil, Packet{}, ErrAuth
+ 	}
+@@ -464,7 +492,7 @@ func (s *Session) Upgrade(shared, transcript []byte) error {
+ 		return err
+ 	}
+ 	h := sha256.Sum256(transcript)
+-	k, err := directionalKeys(prk, "pq v1|"+string(h[:]), s.initiator)
++	k, err := directionalKeys(prk, "pq v1|"+string(h[:]), s.initiator, s.caps)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -474,7 +502,11 @@ func (s *Session) Upgrade(shared, transcript []byte) error {
+ 
+ // directionalKeys expands prk into the two directions' keys and returns them
+ // the right way round for this end.
+-func directionalKeys(prk []byte, context string, initiator bool) (*keys, error) {
++func directionalKeys(prk []byte, context string, initiator bool, caps Caps) (*keys, error) {
++	keySize := keySize
++	if caps&CapAES128 != 0 {
++		keySize, context = 16, "aes128|"+context // a name of its own: not the first half of the longer key
++	}
+ 	kC2S, err := hkdf.Expand(sha256.New, prk, "tsubasa key c2s "+context, keySize)
+ 	if err != nil {
+ 		return nil, err
+@@ -511,7 +543,7 @@ func newSession(psk, dh, ephC, ephS []byte, sid uint32, initiator bool, version
+ 	// Bind the full transcript (both ephemeral public keys, and the version
+ 	// settled on) into the expansion.
+ 	transcript := string(ephC) + string(ephS) + string([]byte{version})
+-	k, err := directionalKeys(prk, "v0|"+transcript, initiator)
++	k, err := directionalKeys(prk, "v0|"+transcript, initiator, caps)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/internal/frame/frame.go b/internal/frame/frame.go
+index 1f79a95..797fca7 100644
+--- a/internal/frame/frame.go
++++ b/internal/frame/frame.go
+@@ -447,6 +447,11 @@ type Ack struct {
+ // BuildStream encodes one STREAM frame of plaintext length
+ // max(padTo, StreamHdr+len(data)).
+ func BuildStream(token uint32, data []byte, padTo int) ([]byte, error) {
++	return BuildStreamTo(nil, token, data, padTo)
++}
++
++// BuildStreamTo is BuildStream into buf, which is overwritten, if it has the room.
++func BuildStreamTo(buf []byte, token uint32, data []byte, padTo int) ([]byte, error) {
+ 	need := StreamHdr + len(data)
+ 	if padTo < need {
+ 		padTo = need
+@@ -454,7 +459,10 @@ func BuildStream(token uint32, data []byte, padTo int) ([]byte, error) {
+ 	if len(data) > 0xFFFF {
+ 		return nil, ErrBounds
+ 	}
+-	b := make([]byte, StreamHdr, padTo)
++	if cap(buf) < padTo {
++		buf = make([]byte, padTo)
++	}
++	b := buf[:StreamHdr]
+ 	b[0] = byte(TypeStream)
+ 	binary.BigEndian.PutUint16(b[1:3], uint16(len(data)))
+ 	binary.BigEndian.PutUint32(b[3:7], token)
+diff --git a/internal/mimic/shortheader.go b/internal/mimic/shortheader.go
+index c2077a5..0f73a0e 100644
+--- a/internal/mimic/shortheader.go
++++ b/internal/mimic/shortheader.go
+@@ -119,11 +119,17 @@ func (d *DataShaper) mask(sample []byte) [aes.BlockSize]byte {
+ 
+ // Wrap returns pkt as it goes on the wire. pkt must be a data packet: twelve
+ // bytes of header and at least sixteen sealed.
+-func (d *DataShaper) Wrap(pkt []byte) []byte {
++func (d *DataShaper) Wrap(pkt []byte) []byte { return d.WrapTo(nil, pkt) }
++
++// WrapTo is Wrap into buf, which is overwritten, if it has the room.
++func (d *DataShaper) WrapTo(buf, pkt []byte) []byte {
+ 	if len(pkt) < shortHdrInner+shortSample {
+ 		panic("mimic: a data packet shorter than its header and tag")
+ 	}
+-	out := make([]byte, 0, DataOverheadClient+len(pkt))
++	if cap(buf) < DataOverheadClient+len(pkt) {
++		buf = make([]byte, DataOverheadClient+len(pkt))
++	}
++	out := buf[:0]
+ 	var first [1]byte
+ 	if _, err := rand.Read(first[:]); err != nil {
+ 		panic("mimic: random bytes: " + err.Error())
+@@ -153,14 +159,14 @@ func (d *DataShaper) headerAt() int {
+ 
+ // Unwrap returns the data packet a wire datagram carries. A datagram that is
+ // not a short-header packet, is too short, or (at a server) whose connection ID
+-// is not the one its session and path have, is ErrNotData.
++// is not the one its session and path have, is ErrNotData, and is left as it was.
++// The packet is made in the datagram's own bytes.
+ func (d *DataShaper) Unwrap(b []byte) ([]byte, error) {
+ 	at := d.headerAt()
+ 	if len(b) < at+shortHdrInner+shortSample || b[0]&0xc0 != 0x40 {
+ 		return nil, ErrNotData
+ 	}
+-	out := make([]byte, len(b)-at)
+-	copy(out, b[at:])
++	out := b[at:]
+ 	m := d.mask(out[shortHdrInner:])
+ 	for i := 0; i < shortHdrInner; i++ {
+ 		out[i] ^= m[i]
+@@ -168,6 +174,9 @@ func (d *DataShaper) Unwrap(b []byte) ([]byte, error) {
+ 	if !d.client {
+ 		id := d.connID(out)
+ 		if subtle.ConstantTimeCompare(id[:], b[1:1+connIDLen]) != 1 {
++			for i := 0; i < shortHdrInner; i++ {
++				out[i] ^= m[i]
++			}
+ 			return nil, ErrNotData
+ 		}
+ 	}
+diff --git a/internal/mimic/tlsseg.go b/internal/mimic/tlsseg.go
+index 079c0f2..0a3862c 100644
+--- a/internal/mimic/tlsseg.go
++++ b/internal/mimic/tlsseg.go
+@@ -453,11 +453,17 @@ func (r *RecordShaper) mask(sample []byte) [aes.BlockSize]byte {
+ 
+ // Wrap returns pkt as it goes on the wire. pkt must be a data packet: twelve
+ // bytes of header and at least sixteen sealed.
+-func (r *RecordShaper) Wrap(pkt []byte) []byte {
++func (r *RecordShaper) Wrap(pkt []byte) []byte { return r.WrapTo(nil, pkt) }
++
++// WrapTo is Wrap into buf, which is overwritten, if it has the room.
++func (r *RecordShaper) WrapTo(buf, pkt []byte) []byte {
+ 	if len(pkt) < shortHdrInner+shortSample {
+ 		panic("mimic: a data packet shorter than its header and tag")
+ 	}
+-	out := appendRecord(make([]byte, 0, recHeaderLen+len(pkt)), recApplicationData, 0x0303, pkt)
++	if cap(buf) < recHeaderLen+len(pkt) {
++		buf = make([]byte, recHeaderLen+len(pkt))
++	}
++	out := appendRecord(buf[:0], recApplicationData, 0x0303, pkt)
+ 	m := r.mask(out[recHeaderLen+shortHdrInner:])
+ 	for i := 0; i < shortHdrInner; i++ {
+ 		out[recHeaderLen+i] ^= m[i]
+@@ -466,13 +472,14 @@ func (r *RecordShaper) Wrap(pkt []byte) []byte {
+ }
+ 
+ // Unwrap returns the data packet a segment carries: ErrNotData for a segment
+-// that is not one application-data record of a packet's size.
++// that is not one application-data record of a packet's size. The packet is made
++// in the segment's own bytes.
+ func (r *RecordShaper) Unwrap(b []byte) ([]byte, error) {
+ 	typ, body, rest, ok := cutRecord(b)
+ 	if !ok || len(rest) != 0 || typ != recApplicationData || len(body) < shortHdrInner+shortSample {
+ 		return nil, ErrNotData
+ 	}
+-	out := append([]byte(nil), body...)
++	out := body
+ 	m := r.mask(out[shortHdrInner:])
+ 	for i := 0; i < shortHdrInner; i++ {
+ 		out[i] ^= m[i]
+diff --git a/internal/obfs/obfs.go b/internal/obfs/obfs.go
+index 95e16ba..c8fea48 100644
+--- a/internal/obfs/obfs.go
++++ b/internal/obfs/obfs.go
+@@ -47,6 +47,7 @@ import (
+ 	"crypto/rand"
+ 	"crypto/sha256"
+ 	"errors"
++	"sync"
+ 	"sync/atomic"
+ )
+ 
+@@ -116,8 +117,14 @@ func (o *Obfuscator) SetMode(m Mode) { o.mode.Store(int32(m)) }
+ // Wrap returns the obfuscated datagram: a 5-byte prefix (random, or a fake TLS
+ // record header in ModeTLS), a fresh random nonce, then pkt XOR keystream(nonce).
+ // The layout and length are identical in every mode.
+-func (o *Obfuscator) Wrap(pkt []byte) []byte {
+-	out := make([]byte, overhead+len(pkt))
++func (o *Obfuscator) Wrap(pkt []byte) []byte { return o.WrapTo(nil, pkt) }
++
++// WrapTo is Wrap into buf, which is overwritten, if it has the room.
++func (o *Obfuscator) WrapTo(buf, pkt []byte) []byte {
++	if cap(buf) < overhead+len(pkt) {
++		buf = make([]byte, overhead+len(pkt))
++	}
++	out := buf[:overhead+len(pkt)]
+ 	nonce := out[prefixLen : prefixLen+nonceLen]
+ 	body := out[prefixLen+nonceLen:]
+ 	if Mode(o.mode.Load()) == ModeTLS {
+@@ -141,7 +148,8 @@ func mustRand(b []byte) {
+ 	}
+ }
+ 
+-// Unwrap reverses Wrap, returning the inner wire datagram. It is mode-agnostic:
++// Unwrap reverses Wrap, returning the inner wire datagram, which it makes in
++// pkt's own bytes. It is mode-agnostic:
+ // it always strips the constant 5-byte prefix and 12-byte nonce, so it decodes a
+ // datagram regardless of which mode the sender used when wrapping it.
+ func (o *Obfuscator) Unwrap(pkt []byte) ([]byte, error) {
+@@ -150,9 +158,8 @@ func (o *Obfuscator) Unwrap(pkt []byte) ([]byte, error) {
+ 	}
+ 	nonce := pkt[prefixLen : prefixLen+nonceLen]
+ 	body := pkt[prefixLen+nonceLen:]
+-	out := make([]byte, len(body))
+-	o.xor(nonce, out, body)
+-	return out, nil
++	o.xor(nonce, body, body)
++	return body, nil
+ }
+ 
+ // PeekSID un-obfuscates only the first four bytes of a wrapped datagram: the
+@@ -164,14 +171,23 @@ func (o *Obfuscator) PeekSID(pkt []byte) (sid uint32, ok bool) {
+ 	if len(pkt) < overhead+4 {
+ 		return 0, false
+ 	}
+-	var b [4]byte
+-	o.xor(pkt[prefixLen:prefixLen+nonceLen], b[:], pkt[overhead:overhead+4])
++	iv := ivs.Get().(*[aes.BlockSize]byte)
++	defer ivs.Put(iv)
++	clear(iv[copy(iv[:], pkt[prefixLen:prefixLen+nonceLen]):])
++	o.block.Encrypt(iv[:], iv[:]) // the keystream's first block
++	b := iv[:4]
++	for i := range b {
++		b[i] ^= pkt[overhead+i]
++	}
+ 	return uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3]), true
+ }
+ 
+ // xor applies the AES-CTR keystream (IV = nonce padded to a block) to src->dst.
+ func (o *Obfuscator) xor(nonce, dst, src []byte) {
+-	var iv [aes.BlockSize]byte
+-	copy(iv[:], nonce)
++	iv := ivs.Get().(*[aes.BlockSize]byte)
++	clear(iv[copy(iv[:], nonce):])
+ 	cipher.NewCTR(o.block, iv[:]).XORKeyStream(dst, src)
++	ivs.Put(iv)
+ }
++
++var ivs = sync.Pool{New: func() any { return new([aes.BlockSize]byte) }}
+diff --git a/link/link.go b/link/link.go
+index 365855e..1100d80 100644
+--- a/link/link.go
++++ b/link/link.go
+@@ -441,13 +441,14 @@ func (l *Link) sealWith(path uint8, pl []byte, flags byte, traffic bool) []byte
+ 	case frame.TypeData, frame.TypeFrag, frame.TypeFecData, frame.TypeFecRepair, frame.TypeStream:
+ 		carries = true
+ 	}
+-	return l.sealAs(path, pl, flags, traffic, !carries)
++	return l.sealAs(nil, path, pl, flags, traffic, !carries)
+ }
+ 
+ // sealAs is sealWith for a datagram the caller knows the kind of. filler: it
+ // goes without there having been anything to send, so the path's rate is
+-// not measured by it (cc.Estimator.OnSend).
+-func (l *Link) sealAs(path uint8, pl []byte, flags byte, traffic, filler bool) []byte {
++// not measured by it (cc.Estimator.OnSend). The datagram is made in buf if
++// that has the room.
++func (l *Link) sealAs(buf []byte, path uint8, pl []byte, flags byte, traffic, filler bool) []byte {
+ 	timed := l.timed.Load()
+ 	var now time.Time
+ 	if timed {
+@@ -468,7 +469,7 @@ func (l *Link) sealAs(path uint8, pl []byte, flags byte, traffic, filler bool) [
+ 	}
+ 	first := pl[0]
+ 	pl[0] |= flags
+-	wire := l.sess.SealPath(path, pl)
++	wire := l.sess.SealPathTo(buf, path, pl)
+ 	pl[0] = first
+ 	if !timed {
+ 		// No report is asked of what this end sends: a record of when each
+@@ -697,6 +698,14 @@ func (l *Link) MaxStreamPayload() int {
+ // application datagrams: the stream layer repairs and orders its own.
+ // filler: the packet has nothing in it that was waiting to be sent.
+ func (l *Link) EncodeStream(token uint32, pkt []byte, filler bool) ([]byte, error) {
++	return l.EncodeStreamTo(nil, token, pkt, filler)
++}
++
++// frames are lent to EncodeStreamTo: a frame is done with once it is sealed.
++var frames = sync.Pool{New: func() any { b := make([]byte, 2048); return &b }}
++
++// EncodeStreamTo is EncodeStream into buf, which is overwritten, if it has the room.
++func (l *Link) EncodeStreamTo(buf []byte, token uint32, pkt []byte, filler bool) ([]byte, error) {
+ 	if l.PQPending() {
+ 		return nil, ErrNotReady
+ 	}
+@@ -708,14 +717,16 @@ func (l *Link) EncodeStream(token uint32, pkt []byte, filler bool) ([]byte, erro
+ 	if len(chunks) != 1 || chunks[0].Frag {
+ 		return nil, fmt.Errorf("link: stream packet of %d B does not fit one datagram", len(pkt))
+ 	}
+-	f, err := frame.BuildStream(token, pkt, chunks[0].PadTo)
++	lent := frames.Get().(*[]byte)
++	defer frames.Put(lent)
++	f, err := frame.BuildStreamTo(*lent, token, pkt, chunks[0].PadTo)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+ 	if l.ps.watched() {
+ 		l.ps.lastData.Store(time.Now().UnixNano())
+ 	}
+-	return l.sealAs(l.ps.pickSteady(), f, 0, true, filler), nil
++	return l.sealAs(buf, l.ps.pickSteady(), f, 0, true, filler), nil
+ }
+ 
+ // buildInners turns sizing chunks into inner DATA/FRAG frames.
+@@ -1302,7 +1313,7 @@ func (l *Link) route(f frame.Frame) []Event {
+ 		}
+ 		return []Event{ev}
+ 	case frame.TypeStream:
+-		return []Event{{Type: EventStream, Data: append([]byte(nil), f.Data...), Token: f.Token}}
++		return []Event{{Type: EventStream, Data: f.Data[:len(f.Data):len(f.Data)], Token: f.Token}} // its own: decode opens each datagram into a new slice
+ 	case frame.TypeFecData:
+ 		if l.dec == nil {
+ 			evs := l.routeInner(f.Data)
+diff --git a/relay/explore.go b/relay/explore.go
+index 9b4b9cd..6596d43 100644
+--- a/relay/explore.go
++++ b/relay/explore.go
+@@ -349,14 +349,15 @@ func (c *Client) drawFlow(l *link.Link, mw *multiWire, path uint8, port uint16)
+ 		return err
+ 	}
+ 	setUDPBuffers(udp)
++	wc := coalesced(udp)
+ 	if cfg.lookQUIC() {
+ 		// Under the look a flow opens with a handshake, as the connection it
+ 		// looks like would (dialHandshake does the same for a session's
+ 		// first paths). One that is not answered carries the path all the same.
+-		_, _, _ = lookHandshake(udp, cfg, &crypto.PathJoin{SID: l.ID(), Path: path}, 2*l.HandshakeRTT()+lookResend)
+-		_ = udp.SetReadDeadline(time.Time{})
++		_, _, _ = lookHandshake(wc, cfg, &crypto.PathJoin{SID: l.ID(), Path: path}, 2*l.HandshakeRTT()+lookResend)
++		_ = wc.SetReadDeadline(time.Time{})
+ 	}
+-	if !mw.set(path, wrapWire(udp, cfg, c.obf)) {
++	if !mw.set(path, wrapWire(wc, cfg, c.obf)) {
+ 		return net.ErrClosed
+ 	}
+ 	_, err = mw.Write(l.KeepaliveOn(path))
+diff --git a/relay/look.go b/relay/look.go
+index 8dac1c5..7fcd356 100644
+--- a/relay/look.go
++++ b/relay/look.go
+@@ -35,6 +35,7 @@ import (
+ // obfuscation, or the QUIC look's data shaper.
+ type wireShaper interface {
+ 	Wrap(pkt []byte) []byte
++	WrapTo(buf, pkt []byte) []byte
+ 	Unwrap(pkt []byte) ([]byte, error)
+ 	PeekSID(pkt []byte) (sid uint32, ok bool)
+ }
+@@ -86,7 +87,9 @@ func (w *shapedWire) Read(p []byte) (int, error) {
+ }
+ 
+ func (w *shapedWire) Write(p []byte) (int, error) {
+-	if _, err := w.c.Write(w.s.Wrap(p)); err != nil {
++	bp := sendPool.Get().(*[]byte)
++	defer sendPool.Put(bp)
++	if _, err := w.c.Write(w.s.WrapTo(*bp, p)); err != nil {
+ 		return 0, err
+ 	}
+ 	return len(p), nil
+diff --git a/relay/multiwire.go b/relay/multiwire.go
+index 3d4739a..4e4a595 100644
+--- a/relay/multiwire.go
++++ b/relay/multiwire.go
+@@ -193,8 +193,12 @@ func (m *multiWire) Read(p []byte) (int, error) {
+ 				return 0, os.ErrDeadlineExceeded
+ 			}
+ 		}
+-		t := time.NewTimer(d)
+-		defer t.Stop()
++		t := readTimers.Get().(*time.Timer)
++		t.Reset(d)
++		defer func() {
++			t.Stop() // since Go 1.23 nothing is left in the channel after it
++			readTimers.Put(t)
++		}()
+ 		timeout = t.C
+ 	}
+ 	select {
+@@ -209,6 +213,8 @@ func (m *multiWire) Read(p []byte) (int, error) {
+ 	}
+ }
+ 
++var readTimers = sync.Pool{New: func() any { t := time.NewTimer(time.Hour); t.Stop(); return t }}
++
+ func (m *multiWire) take(p, b []byte) int {
+ 	n := copy(p, b)
+ 	b = b[:cap(b)]
+diff --git a/relay/obfswire.go b/relay/obfswire.go
+index 3eddca2..e1e7ee9 100644
+--- a/relay/obfswire.go
++++ b/relay/obfswire.go
+@@ -53,6 +53,10 @@ type obfsWire struct {
+ // allocation per packet.
+ var obfsReadPool = sync.Pool{New: func() any { b := make([]byte, maxDatagram+64); return &b }}
+ 
++// sendPool lends the buffers datagrams are sealed and wrapped in on their way to
++// a write, which is done with them when it returns.
++var sendPool = sync.Pool{New: func() any { b := make([]byte, 2048); return &b }}
++
+ func (w *obfsWire) Read(p []byte) (int, error) {
+ 	bp := obfsReadPool.Get().(*[]byte)
+ 	defer obfsReadPool.Put(bp)
+@@ -71,7 +75,9 @@ func (w *obfsWire) Read(p []byte) (int, error) {
+ }
+ 
+ func (w *obfsWire) Write(p []byte) (int, error) {
+-	if _, err := w.c.Write(w.o.Wrap(p)); err != nil {
++	bp := sendPool.Get().(*[]byte)
++	defer sendPool.Put(bp)
++	if _, err := w.c.Write(w.o.WrapTo(*bp, p)); err != nil {
+ 		return 0, err
+ 	}
+ 	return len(p), nil
+diff --git b/relay/receive.go b/relay/receive.go
+new file mode 100644
+index 0000000..c88257b
+--- /dev/null
++++ b/relay/receive.go
+@@ -0,0 +1,119 @@
++// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
++
++package relay
++
++import (
++	"net"
++	"net/netip"
++	"sync"
++)
++
++// weft: datagrams read many at a time. Where the kernel joins a flow's datagrams
++// on their way in (UDP generic receive offload, Linux 5.0), one system call and one
++// trip up the stack bring a run of them; elsewhere a read brings one, as it did.
++
++// receiver is what a server's receive loop reads. A datagram next returns is good
++// until the next call.
++type receiver interface {
++	next() (pkt []byte, addr *net.UDPAddr, err error)
++}
++
++func newReceiver(w packetWire) receiver {
++	switch w := w.(type) {
++	case *net.UDPConn:
++		return newUDPReceiver(w, nil)
++	case *portSock:
++		return newUDPReceiver(w.c, func(a *net.UDPAddr) { w.set.note(a, w.i, false) })
++	}
++	return &plainReceiver{w: w, buf: make([]byte, maxDatagram)}
++}
++
++type plainReceiver struct {
++	w   packetWire
++	buf []byte
++}
++
++func (r *plainReceiver) next() ([]byte, *net.UDPAddr, error) {
++	n, addr, err := r.w.ReadFromUDP(r.buf)
++	return r.buf[:n], addr, err
++}
++
++type udpReceiver struct {
++	c        *net.UDPConn
++	joined   bool // the kernel joins datagrams, and says beside each read what it joined
++	buf, oob []byte
++	rest     []byte // what is left of the last read
++	size     int    // of each datagram in it but the last, which may be shorter
++	from     netip.AddrPort
++	addr     *net.UDPAddr // from, as the callers take it: made anew only when it changes
++	note     func(*net.UDPAddr)
++}
++
++func newUDPReceiver(c *net.UDPConn, note func(*net.UDPAddr)) *udpReceiver {
++	r := &udpReceiver{c: c, buf: make([]byte, maxDatagram), note: note}
++	if r.joined = joinDatagrams(c); r.joined {
++		r.oob = make([]byte, joinedSpace)
++	}
++	return r
++}
++
++func (r *udpReceiver) next() ([]byte, *net.UDPAddr, error) {
++	if len(r.rest) == 0 {
++		var n int
++		var from netip.AddrPort
++		var err error
++		size := 0
++		if r.joined {
++			var oobn int
++			n, oobn, _, from, err = r.c.ReadMsgUDPAddrPort(r.buf, r.oob)
++			size = joinedSize(r.oob[:oobn])
++		} else {
++			n, from, err = r.c.ReadFromUDPAddrPort(r.buf)
++		}
++		if err != nil {
++			return nil, nil, err
++		}
++		if r.addr == nil || from != r.from {
++			r.from, r.addr = from, net.UDPAddrFromAddrPort(from)
++		}
++		if r.note != nil {
++			r.note(r.addr)
++		}
++		if size <= 0 || size > n {
++			size = n
++		}
++		r.rest, r.size = r.buf[:n], size
++	}
++	var pkt []byte
++	pkt, r.rest = cutJoined(r.rest, r.size)
++	return pkt, r.addr, nil
++}
++
++// cutJoined takes the first datagram of size off b; the last is what is left.
++func cutJoined(b []byte, size int) (pkt, rest []byte) {
++	n := min(size, len(b))
++	return b[:n:n], b[n:]
++}
++
++// joinedConn is a client's socket that hands out joined datagrams one a Read.
++type joinedConn struct {
++	*net.UDPConn
++	mu sync.Mutex
++	r  *udpReceiver
++}
++
++// coalesced is c, reading datagrams joined where the kernel joins them.
++func coalesced(c *net.UDPConn) wireConn {
++	r := newUDPReceiver(c, nil)
++	if !r.joined {
++		return c
++	}
++	return &joinedConn{UDPConn: c, r: r}
++}
++
++func (c *joinedConn) Read(p []byte) (int, error) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	pkt, _, err := c.r.next()
++	return copy(p, pkt), err
++}
+diff --git b/relay/receive_linux.go b/relay/receive_linux.go
+new file mode 100644
+index 0000000..5586cbe
+--- /dev/null
++++ b/relay/receive_linux.go
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
++
++//go:build linux
++
++package relay
++
++import (
++	"encoding/binary"
++	"net"
++
++	"golang.org/x/sys/unix"
++)
++
++// joinedSpace holds the one control message asked for: the size of the datagrams
++// joined, an int.
++var joinedSpace = unix.CmsgSpace(4)
++
++// joinDatagrams asks the kernel to join c's datagrams; false where it cannot.
++func joinDatagrams(c *net.UDPConn) bool {
++	rc, err := c.SyscallConn()
++	if err != nil {
++		return false
++	}
++	ok := false
++	err = rc.Control(func(fd uintptr) {
++		ok = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1) == nil
++	})
++	return ok && err == nil
++}
++
++// joinedSize is the size of the datagrams a read's control messages say were
++// joined, or 0 for a read of one.
++func joinedSize(oob []byte) int {
++	for len(oob) >= unix.CmsgLen(0) {
++		h, data, rest, err := unix.ParseOneSocketControlMessage(oob)
++		if err != nil {
++			return 0
++		}
++		if h.Level == unix.IPPROTO_UDP && h.Type == unix.UDP_GRO && len(data) >= 4 {
++			return int(int32(binary.NativeEndian.Uint32(data)))
++		}
++		oob = rest
++	}
++	return 0
++}
+diff --git b/relay/receive_other.go b/relay/receive_other.go
+new file mode 100644
+index 0000000..a81950e
+--- /dev/null
++++ b/relay/receive_other.go
+@@ -0,0 +1,13 @@
++// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
++
++//go:build !linux
++
++package relay
++
++import "net"
++
++const joinedSpace = 0
++
++func joinDatagrams(*net.UDPConn) bool { return false }
++
++func joinedSize([]byte) int { return 0 }
+diff --git b/relay/receive_test.go b/relay/receive_test.go
+new file mode 100644
+index 0000000..e89a56c
+--- /dev/null
++++ b/relay/receive_test.go
+@@ -0,0 +1,84 @@
++// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
++
++package relay
++
++import (
++	"bytes"
++	"net"
++	"testing"
++	"time"
++)
++
++func TestCutJoined(t *testing.T) {
++	b := []byte("aaabbbcc")
++	var got []string
++	for len(b) > 0 {
++		var p []byte
++		p, b = cutJoined(b, 3)
++		if cap(p) != len(p) {
++			t.Fatal("a datagram reaches into the next")
++		}
++		got = append(got, string(p))
++	}
++	if len(got) != 3 || got[0] != "aaa" || got[1] != "bbb" || got[2] != "cc" {
++		t.Fatal(got)
++	}
++}
++
++// Whatever the kernel joins, each datagram comes out as it was sent, from whom it
++// was sent, empty ones too.
++func TestReceiverKeepsDatagrams(t *testing.T) {
++	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer c.Close()
++	setUDPBuffers(c)
++	to := c.LocalAddr().(*net.UDPAddr)
++	r := newUDPReceiver(c, nil)
++	for i := range 2 {
++		s, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer s.Close()
++		var bufs [][]byte
++		var addrs []*net.UDPAddr
++		for j := range 40 {
++			n := 1300
++			if j%8 == 7 {
++				n = 1000 + j // a shorter one ends a run
++			}
++			bufs, addrs = append(bufs, bytes.Repeat([]byte{byte(i*100 + j)}, n)), append(addrs, to)
++		}
++		if w := newBatchWriter(s); w != nil {
++			err = w.write(bufs, addrs, true)
++		} else {
++			for _, b := range bufs {
++				_, err = s.WriteToUDP(b, to)
++			}
++		}
++		if err != nil {
++			t.Fatal(err)
++		}
++		_, _ = s.WriteToUDP(nil, to)
++		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
++		joined := 0
++		for j, want := range append(bufs, nil) {
++			got, from, err := r.next()
++			if err != nil {
++				t.Fatal(j, err)
++			}
++			if len(r.rest) > 0 {
++				joined++
++			}
++			if !bytes.Equal(got, want) || from.Port != s.LocalAddr().(*net.UDPAddr).Port {
++				t.Fatalf("datagram %d: %d bytes from %v", j, len(got), from)
++			}
++		}
++		t.Logf("joined by the kernel: %t, %d of %d datagrams came with another", r.joined, joined, len(bufs))
++		if r.joined && joined == 0 {
++			t.Error("the kernel takes the option and joined nothing")
++		}
++	}
++}
+diff --git a/relay/relay.go b/relay/relay.go
+index 27f24a9..7b0486b 100644
+--- a/relay/relay.go
++++ b/relay/relay.go
+@@ -615,6 +615,11 @@ func (s *Server) writeTo(ss *serverSession, b []byte, addr *net.UDPAddr) (int, e
+ // the session sealed for another path than the first goes to that path's
+ // address (the client's other socket), and the outer obfuscation wraps it.
+ func (s *Server) outbound(ss *serverSession, b []byte, addr *net.UDPAddr) ([]byte, *net.UDPAddr) {
++	return s.outboundTo(nil, ss, b, addr)
++}
++
++// outboundTo is outbound that wraps into buf, if it has the room.
++func (s *Server) outboundTo(buf []byte, ss *serverSession, b []byte, addr *net.UDPAddr) ([]byte, *net.UDPAddr) {
+ 	if ss.link != nil && len(b) >= 12 && binary.BigEndian.Uint32(b[0:4]) == ss.link.ID() {
+ 		if path := b[4] & 0x7f; path != 0 && path < crypto.MaxPaths {
+ 			if a := ss.pathAddr(path); a != nil {
+@@ -624,7 +629,7 @@ func (s *Server) outbound(ss *serverSession, b []byte, addr *net.UDPAddr) ([]byt
+ 	}
+ 	ss.out.Add(uint64(len(b)))
+ 	if ss.key != nil && ss.key.obf != nil {
+-		b = ss.key.obf.Wrap(b)
++		b = ss.key.obf.WrapTo(buf, b)
+ 	}
+ 	return b, addr
+ }
+@@ -957,7 +962,7 @@ func (s *Server) Run(ctx context.Context) error {
+ 
+ // recvLoop reads datagrams from one socket and dispatches each to handle.
+ func (s *Server) recvLoop(ctx context.Context, conn packetWire) error {
+-	buf := make([]byte, maxDatagram)
++	in := newReceiver(conn)
+ 	left := 0 // reads until the deadline is set again (tunUpstream.ReadApp)
+ 	for {
+ 		if ctx.Err() != nil {
+@@ -968,7 +973,7 @@ func (s *Server) recvLoop(ctx context.Context, conn packetWire) error {
+ 			left = 64
+ 		}
+ 		left--
+-		n, addr, err := conn.ReadFromUDP(buf)
++		pkt, addr, err := in.next()
+ 		if err != nil {
+ 			left = 0
+ 			if isTimeout(err) {
+@@ -979,9 +984,8 @@ func (s *Server) recvLoop(ctx context.Context, conn packetWire) error {
+ 			}
+ 			return err
+ 		}
+-		pkt := buf[:n]
+ 		key := -1 // which key the datagram is under, when the wire says
+-		if s.look != nil && n > 0 && pkt[0]&0x80 != 0 {
++		if s.look != nil && len(pkt) > 0 && pkt[0]&0x80 != 0 {
+ 			s.lookLong(ctx, pkt, addr) // a long header: a handshake flight, or a stranger's
+ 			continue
+ 		}
+@@ -2864,7 +2868,7 @@ func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireCon
+ 			return nil, nil, derr
+ 		}
+ 		setUDPBuffers(udp) // high-BDP paths need a big socket buffer or bursts drop (inner TCP reads loss)
+-		wc = udp
++		wc = coalesced(udp)
+ 	}
+ 	cfg = cfg.linkConfig()
+ 	var tun wireConn
+@@ -2945,7 +2949,7 @@ func dialHandshake(addr *net.UDPAddr, cfg Config, obf *obfs.Obfuscator) (wireCon
+ 				return nil, nil, derr
+ 			}
+ 			setUDPBuffers(udp)
+-			raws = append(raws, udp)
++			raws = append(raws, coalesced(udp))
+ 		}
+ 		if cfg.lookQUIC() {
+ 			// Under the look each further path opens with a handshake, as the
+diff --git a/relay/streams.go b/relay/streams.go
+index 2c40286..1242afd 100644
+--- a/relay/streams.go
++++ b/relay/streams.go
+@@ -69,6 +69,7 @@ type serverStreams struct {
+ 	// Used by the connection's goroutine alone, for SendBatch.
+ 	batch *batchWriter
+ 	wires [][]byte
++	bufs  [][]byte // what they are wrapped in, for the next batch again
+ 	addrs []*net.UDPAddr
+ }
+ 
+@@ -168,16 +169,25 @@ func (s *Server) sendStreamBatch(st *serverStreams, token uint32, pkts [][]byte,
+ 	ss.sent.Add(1)
+ 	peer, _ := ss.snapshot()
+ 	st.wires, st.addrs = st.wires[:0], st.addrs[:0]
++	sealed := sendPool.Get().(*[]byte)
++	defer sendPool.Put(sealed)
+ 	var firstErr error
+ 	for i, p := range pkts {
+-		w, err := ss.link.EncodeStream(token, p, filler[i])
++		buf := *sealed
++		if ss.key == nil || ss.key.obf == nil {
++			buf = nil // nothing wraps it: it is kept until the batch goes
++		}
++		w, err := ss.link.EncodeStreamTo(buf, token, p, filler[i])
+ 		if err != nil {
+ 			if firstErr == nil {
+ 				firstErr = err
+ 			}
+ 			continue
+ 		}
+-		w, a := s.outbound(ss, w, peer)
++		if len(st.bufs) == len(st.wires) {
++			st.bufs = append(st.bufs, make([]byte, 2048))
++		}
++		w, a := s.outboundTo(st.bufs[len(st.wires)], ss, w, peer)
+ 		st.wires = append(st.wires, w)
+ 		st.addrs = append(st.addrs, a)
+ 	}
+@@ -607,7 +617,9 @@ func (c *Client) sendStream(token uint32, p []byte, filler bool) error {
+ 	if l == nil {
+ 		return ErrNoStreams
+ 	}
+-	w, err := l.EncodeStream(token, p, filler)
++	bp := sendPool.Get().(*[]byte)
++	defer sendPool.Put(bp) // a chain's channel, too, sends a copy
++	w, err := l.EncodeStreamTo(*bp, token, p, filler)
+ 	if err != nil {
+ 		return err
+ 	}

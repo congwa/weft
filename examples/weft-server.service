@@ -1,0 +1,19 @@
+# 放到 /etc/systemd/system/。/etc/weft 目录和 server.yaml 须归 weft 用户所有，
+# server.yaml 权限 600。
+# 也可以直接运行 `weft service install server -c <配置>`，由程序生成同样的单元。
+[Unit]
+Description=weft server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=weft
+ExecStart=/usr/local/bin/weft server -c /etc/weft/server.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=2
+LimitNOFILE=1048576
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

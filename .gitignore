@@ -1,0 +1,9 @@
+/dist/
+/build/
+/weft
+/weft.exe
+*.token
+*.sock
+/client.yaml
+/server.yaml
+/relay.yaml

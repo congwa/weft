@@ -1,0 +1,24 @@
+# 客户端配置。权限须为仅本人可读写：chmod 600 client.yaml
+listen: 127.0.0.1:17890        # 只允许回环地址
+interface: auto                # 对外流量绑定的物理网卡；可写网卡名，如 en0
+bootstrap_dns: [223.5.5.5, 1.1.1.1] # 只用于解析下面 entries 中的域名
+# token: 本机令牌；不填时自动生成，保存在同目录的 client.token
+
+nodes:
+  # 直连：只有一个入口
+  - name: tokyo
+    user: alice
+    password: "change-me-alice"
+    entries: ["tokyo.example.com:15300-15307"]
+    paths: 4
+    hop: 20m                   # 约每 20 分钟换一组本机端口并重新握手，连接不断开；off 表示不换
+    always_on: true            # 启动即连接、空闲不释放，首次使用无须等待握手；默认 false
+
+  # 承载：有多个入口或经过中转，切换入口时已有连接不断开
+  - name: osaka
+    user: alice
+    password: "change-me-alice"
+    chain_password: "change-me-chain"
+    entries:
+      - "osaka.example.com:15310"
+      - "relay.example.com:15300"

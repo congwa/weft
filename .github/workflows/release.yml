@@ -1,0 +1,19 @@
+name: 发布
+on:
+  push: { tags: ["v*"] }
+permissions: { contents: read }
+jobs:
+  test: { uses: ./.github/workflows/test.yml }
+  kernels:
+    uses: ./.github/workflows/kernels.yml
+    permissions: { contents: read, issues: write } # 被调用的工作流声明了 issues 权限
+  release:
+    needs: [test, kernels]
+    runs-on: ubuntu-latest
+    permissions: { contents: write }
+    env: { GH_TOKEN: "${{ github.token }}" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - run: scripts/build.sh "$GITHUB_REF_NAME"
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes

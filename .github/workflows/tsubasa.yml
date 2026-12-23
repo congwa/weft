@@ -1,0 +1,56 @@
+name: tsubasa 更新
+# 需要在仓库设置中允许 GitHub Actions 创建拉取请求。合并由人确认。
+on:
+  schedule: [{ cron: "43 4 * * *" }]
+  workflow_dispatch:
+permissions: { contents: read }
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: { contents: write, pull-requests: write }
+    env: { GH_TOKEN: "${{ github.token }}", MODULE: github.com/AFK-in-RL/tsubasa }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - id: v
+        run: |
+          old=$(go list -m -f '{{.Version}}' "$MODULE")
+          new=$(go list -m -f '{{.Version}}' "$MODULE@latest")
+          branch=tsubasa-$new
+          if [ "$old" = "$new" ] || git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null; then exit 0; fi
+          title="升级 tsubasa 到 $new"
+          # 次版本号是线协议代际，变化时两端须同时升级。
+          if [ "$(cut -d. -f2 <<< "$old")" != "$(cut -d. -f2 <<< "$new")" ]; then title="$title（两端须同时升级）"; fi
+          { echo "new=$new"; echo "old=$old"; echo "branch=$branch"; echo "title=$title"; } >> "$GITHUB_OUTPUT"
+      - if: steps.v.outputs.new
+        env: { NEW: "${{ steps.v.outputs.new }}" }
+        run: |
+          scripts/tsubasa.sh update "$NEW"
+          scripts/notices.sh > THIRD_PARTY_NOTICES
+      - id: test
+        if: steps.v.outputs.new
+        continue-on-error: true
+        run: |
+          go vet ./...
+          go test -race -timeout 15m ./...
+          (cd third_party/tsubasa && go test -timeout 10m ./crypto ./internal/... ./link ./relay)
+          WEFT_KERNELS=$(scripts/kernels.sh "$RUNNER_TEMP/kernels" stable)
+          export WEFT_KERNELS
+          go test -count=1 -run "OfficialKernels" ./internal/app ./cmd/weft
+      - if: steps.v.outputs.new
+        env:
+          OLD: ${{ steps.v.outputs.old }}
+          NEW: ${{ steps.v.outputs.new }}
+          BRANCH: ${{ steps.v.outputs.branch }}
+          TITLE: ${{ steps.v.outputs.title }}
+          RESULT: ${{ steps.test.outcome }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git add go.mod go.sum THIRD_PARTY_NOTICES third_party
+          git commit -m "$TITLE"
+          git push origin "$BRANCH"
+          gh pr create --title "$TITLE" --body "$OLD → $NEW。测试结果：$RESULT（$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID）。合并前请核对上游许可证与更新说明。"
+          [ "$RESULT" = success ]

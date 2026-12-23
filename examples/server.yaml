@@ -1,0 +1,7 @@
+# 出口配置。权限须为仅本人可读写：chmod 600 server.yaml
+listen: ":15300-15307"         # 防火墙放行这些 UDP 端口
+carry_listen: ":15310"         # 供多入口和中转使用；不需要时与 chain_password 一起删除
+chain_password: "change-me-chain"
+users:
+  - { name: alice, password: "change-me-alice" }
+allow_private: []              # 默认拒绝访问内网和本服务器自身的公网 IP；可按 IP 或网段放行

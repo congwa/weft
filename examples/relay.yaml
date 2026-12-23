@@ -1,0 +1,5 @@
+# 中转配置。权限须为仅本人可读写：chmod 600 relay.yaml
+listen: ":15300"
+chain_password: "change-me-chain" # 与出口和客户端相同；中转不持有用户密码，看不到流量内容
+next: ["osaka.example.com:15310"] # 出口的 carry_listen
+hop: 20m                          # 中转到出口一段的更换间隔；off 表示不换
